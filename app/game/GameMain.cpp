@@ -5,6 +5,7 @@
 //
 //   fut_game <iso-or-folder> [--size WxH] [--windowed | --fullscreen] [--render-scale auto|<factor>]
 //            [--filter linear|nearest] [--aspect auto|4:3|16:9|16:10|21:9|<w>:<h>] [--saves <dir>]
+//            [--inspector] [--viewer] [--script-log] [--console]
 //   fut_game                       (no arguments, e.g. double-clicked: platform/sdl/Launcher.h finds the disc)
 //
 // The picture: the game renders the Xbox's 640 x 480 frame, which the device draws into the largest 4:3 rectangle of
@@ -46,26 +47,34 @@
 #include "core/fs/Vfs.h"
 #include "engine/ni/ScreenCanvas.h"
 #include "game/app/App.h"
+#include "game/debug/InspectorSnapshot.h"
 #include "game/app/MemoryCards.h"
 #include "game/app/SaveStorage.h"
+#include "game/level/LevelData.h"
 #include "game/sound/GameSound.h"
+#include "game/script/ScriptDebugLog.h"
 #include "game/text/TextObject.h"
 #include "platform/sdl/GamepadInput.h"
+#include "platform/sdl/InspectorWindow.h"
 #include "platform/sdl/Launcher.h"
 #include "platform/sdl/MovieService.h"
 #include "platform/sdl/SdlSoundBackend.h"
 #include "platform/sdl/Window.h"
+#include "platform/sdl/ViewerWindow.h"
 #include "render/nixbox/NiXBoxRenderer.h"
 #include "render/xd3d/D3D11Device.h"
 
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace fut;
@@ -99,11 +108,13 @@ int main(int argc, char** argv) {
         if (boxes) platform::ErrorBox(text);
         return rc;
     };
-    std::string source = argc >= 2 ? argv[1] : platform::FindDisc(CheckDisc);   // the disc image / folder
-    if (argc < 2 && source.empty()) {                 // (no argument and the dialog cancelled)
+    const int firstOption = argc >= 2 && std::string(argv[1]).starts_with("--") ? 1 : 2;
+    std::string source = (argc >= 2 && firstOption == 2) ? argv[1] : platform::FindDisc(CheckDisc);   // disc path or remembered disc
+    if (source.empty()) {                             // (no argument / option-only launch and the dialog cancelled)
         std::fprintf(stderr, "usage: fut_game <iso-or-folder> [--size WxH] [--windowed | --fullscreen]"
                              " [--render-scale auto|<factor>] [--filter linear|nearest]"
-                             " [--aspect auto|4:3|16:9|16:10|21:9|<w>:<h>] [--saves <dir>]");
+                             " [--aspect auto|4:3|16:9|16:10|21:9|<w>:<h>] [--saves <dir>]"
+                             " [--inspector] [--viewer] [--script-log] [--console]");
         std::fputs("\n", stderr);
         return 2;
     }
@@ -113,7 +124,8 @@ int main(int argc, char** argv) {
     double renderScale = 0;                           // (--render-scale: 0 = auto)
     double aspect = 4.0 / 3.0;                        // (--aspect: the canvas's shape; 0 = auto, the window's)
     std::filesystem::path saveDir = SaveFolder();     // (--saves <dir>)
-    for (int i = 2; i < argc; ++i) {
+    bool openInspector = false, openViewer = false, scriptLog = false, openConsole = false;
+    for (int i = firstOption; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--size" && i + 1 < argc) std::sscanf(argv[++i], "%ux%u", &width, &height), fullscreen = false;
         else if (a == "--windowed") fullscreen = false;
@@ -135,10 +147,19 @@ int main(int argc, char** argv) {
             else if (std::sscanf(s.c_str(), "%u:%u", &w, &h) == 2 && w > 0 && h > 0) aspect = double(w) / h;
             else return fail("--aspect takes auto, 4:3, 16:9, 16:10, 21:9 or <w>:<h>", 2);
         } else if (a == "--saves" && i + 1 < argc) saveDir = argv[++i];
+        else if (a == "--inspector") openInspector = true, scriptLog = true;
+        else if (a == "--viewer") openViewer = true;
+        else if (a == "--script-log") scriptLog = true;
+        else if (a == "--console") openConsole = true;
         else {
             return fail(std::string("unknown option (or its value missing): ") + argv[i], 2);
         }
     }
+    if (openConsole || (scriptLog && boxes)) {
+        if (!platform::OpenConsole()) return fail("could not create or attach a console", 1);
+    }
+    script::SetDebugPrintLogging(scriptLog, openInspector);
+
     std::string error;
     fs::Vfs vfs;
     if (!vfs.Open(source, error)) return fail(source + ": " + error, 1);
@@ -152,6 +173,9 @@ int main(int argc, char** argv) {
     const std::vector<u8>& xbeFile = xbe::GameImage().Bytes();
     platform::Window window;
     if (!window.Create("Futurama", width, height, false, fullscreen)) return fail("window creation failed", 1);
+    platform::InspectorWindow inspector;
+    if (openInspector && !inspector.Create())
+        return fail("the live inspector window could not be created", 1);
 #ifndef _WIN32
     setenv("DXVK_WSI_DRIVER", "SDL3", 1);             // (DXVK-native: its window system is SDL3's; read at device creation)
 #endif
@@ -167,6 +191,18 @@ int main(int argc, char** argv) {
     if (!device.Init(window.NativeHandle(), window.Width(), window.Height(), error)) return fail(error, 1);
     device.SetFilter(filter);
     render::nixbox::NiXBoxRenderer renderer(device);  // the factory 0x0014C200 (App+0x104)
+    // Declare the viewer after the renderer/device so its NiRenderedTexture and auxiliary swap chain are
+    // released while both owners are still alive.
+    platform::ViewerWindow viewer;
+    if (openViewer && !viewer.Create())
+        return fail("the live 3D viewer window could not be created", 1);
+    if (openViewer && !viewer.Initialize(renderer, device, error)) return fail(error, 1);
+    if (openInspector || openViewer) {
+        window.SetAuxiliaryEventHandler([&](const SDL_Event& event) {
+            if (inspector.HandleEvent(event)) return true;
+            return viewer.HandleEvent(event);
+        });
+    }
     platform::Gamepads gamepads;
     input::GamepadState pad0{};
     game::app::HostSaveStorage saves(saveDir);        // (one directory per save game, as the U:\ model)
@@ -220,17 +256,83 @@ int main(int argc, char** argv) {
     app.input.onRumble = [&](const input::Pad& p) { gamepads.SetMotors(p.Port(), p.motorLeft, p.motorRight); };
     const char* startLevel = nullptr;                 // (null = the boot)
     if (!app.Init(startLevel)) return fail("App::Init failed", 1);
+    game::debug::InspectorSnapshot inspectorSnapshot;
+    std::deque<std::string> inspectorConsole;
+    u64 inspectorConsoleRevision = 0;
+    Uint64 lastInspectorSnapshotNs = 0;
+    Uint64 lastInspectorRenderNs = 0;
+    int lastInspectorPage = -1;
+    u64 lastInspectorCollectionRevision = ~u64(0);
+    constexpr Uint64 kInspectorRenderIntervalNs = 33'333'333;    // 30 Hz; no redraw on every game frame
     for (s32 f = 0; window.Pump(); ++f) {
         if (window.Resized()) device.Resize(window.Width(), window.Height());   // (the swap chain follows the window)
         gamepads.Poll();                              // (Input_Update reads the pads through readPad every step)
         app.frame = f;
         app.qpc = platform::Window::Counter() - base;
-        if (!app.Frame()) break;                      // (the App quits: no context requested)
+        if (!app.Frame()) break;                      // (the App quits: no context requested; do not inspect dead state)
         if (f == 0) window.Show();                    // (the first frame is presented: no empty window before it)
+
+        // Script output is event-driven and independent of 3D geometry snapshots.
+        if (inspector.Open()) {
+            const auto printedMessages = script::DrainDebugPrints();
+            for (const auto& message : printedMessages) {
+                const std::string line = "[" + std::to_string(message.sequence) + "] " + message.text;
+                inspectorConsole.push_back(line);
+                inspectorSnapshot.consoleLines.push_back(line);
+                ++inspectorConsoleRevision;
+            }
+            while (inspectorConsole.size() > 512) inspectorConsole.pop_front();
+            if (inspectorSnapshot.consoleLines.size() > 512) {
+                const auto excess = inspectorSnapshot.consoleLines.size() - 512;
+                inspectorSnapshot.consoleLines.erase(inspectorSnapshot.consoleLines.begin(),
+                    inspectorSnapshot.consoleLines.begin() + static_cast<std::ptrdiff_t>(excess));
+            }
+            inspectorSnapshot.consoleRevision = inspectorConsoleRevision;
+            inspectorSnapshot.scriptLogging = script::DebugPrintLoggingEnabled();
+        }
+
+        if (inspector.Open() || viewer.Open()) {
+            const Uint64 nowNs = SDL_GetTicksNS();
+            const int currentPage = inspector.Open() ? inspector.PageIndex() : -1;
+            const bool pageChanged = currentPage != lastInspectorPage;
+            const u64 collectionRevision = inspector.Open() ? inspector.CollectionRevision() : 0;
+            const bool collectionChanged = collectionRevision != lastInspectorCollectionRevision;
+
+            game::debug::SnapshotOptions requirements;
+            if (inspector.Open()) requirements = inspector.SnapshotRequirements();
+            const bool needsInspectorSnapshot = requirements.includeOverview || requirements.includeObjects ||
+                                                requirements.includeScene || requirements.includeThreads;
+            const Uint64 snapshotIntervalNs = Uint64(inspector.SnapshotIntervalMs()) * 1'000'000;
+            const bool stateChanged = pageChanged || collectionChanged;
+            if (needsInspectorSnapshot && (stateChanged || lastInspectorSnapshotNs == 0 ||
+                nowNs - lastInspectorSnapshotNs >= snapshotIntervalNs)) {
+                auto fresh = game::debug::BuildInspectorSnapshot(app, requirements);
+                if (inspector.Open()) {
+                    fresh.consoleLines.assign(inspectorConsole.begin(), inspectorConsole.end());
+                    fresh.consoleRevision = inspectorConsoleRevision;
+                    fresh.scriptLogging = script::DebugPrintLoggingEnabled();
+                }
+                inspectorSnapshot = std::move(fresh);
+                lastInspectorSnapshotNs = nowNs;
+            }
+
+            if (pageChanged || collectionChanged || lastInspectorRenderNs == 0 ||
+                nowNs - lastInspectorRenderNs >= kInspectorRenderIntervalNs) {
+                if (inspector.Open()) inspector.Render(inspectorSnapshot);
+                if (viewer.Open()) {
+                    const game::LevelData* level = app.CurrentLevel();
+                    viewer.Render(level);
+                }
+                lastInspectorRenderNs = nowNs;
+            }
+            lastInspectorPage = currentPage;
+            lastInspectorCollectionRevision = collectionRevision;
+        }
         if (soundOffline) {                           // (offline: the published state rendered and dropped)
             soundDrop.clear();
             soundBackend.RenderFrames(25 * app.lastSteps, soundDrop);   // 800 samples per 1/60 s step
         }
     }
+    script::SetDebugPrintLogging(false);              // drain and join the asynchronous stdout writer
     return finish(0);
 }
