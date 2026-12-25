@@ -9,9 +9,12 @@
 
 #include "core/Types.h"
 
+#include <functional>
 #include <string>
+#include <utility>
 
 struct SDL_Window;
+union SDL_Event;
 struct HWND__;
 
 namespace fut::platform {
@@ -40,6 +43,9 @@ public:
     static bool InitSdl();
     // Handles pending events; false once the window was closed.
     bool Pump();
+    // Route events belonging to auxiliary SDL windows (e.g. the live inspector) before the game window handles them.
+    // Return true to consume an event; false leaves it for the primary game window.
+    void SetAuxiliaryEventHandler(std::function<bool(const SDL_Event&)> handler) { auxiliaryEventHandler_ = std::move(handler); }
     SDL_Window* Handle() const { return window_; }
     // The swap chain's window: the HWND on Windows; elsewhere the SDL_Window* itself, which DXVK-native takes in
     // the HWND's place (its SDL3 WSI).
@@ -65,6 +71,7 @@ private:
     bool pressed_[512] = {};
     bool looking_ = false;
     s32 dx_ = 0, dy_ = 0;
+    std::function<bool(const SDL_Event&)> auxiliaryEventHandler_;
 };
 
 }  // namespace fut::platform

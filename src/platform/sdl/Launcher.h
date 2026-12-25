@@ -24,6 +24,8 @@ namespace fut::platform {
 // it has one (a start from a terminal; inherited handles, e.g. a redirection, are kept). True when the errors should
 // also go to message boxes (no console of its own at start). Other platforms: false.
 bool SetUpConsole();
+// Allocate a console for a GUI-subsystem Windows build when the user explicitly enables script logging.
+bool OpenConsole();
 
 // The error in a message box (UTF-8 text), titled like the game window.
 void ErrorBox(const std::string& text);

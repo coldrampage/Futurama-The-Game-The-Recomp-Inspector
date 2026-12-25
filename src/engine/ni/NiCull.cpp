@@ -137,7 +137,7 @@ void NiCamera::SetFrustum(const f32 f[6]) {           // orig: 0x00011960
 }
 
 // ---- the pass (4) ----------------------------------------------------------------------------------------------
-NiCullPass::NiCullPass(const NiCamera& cam) : camera(cam) {
+NiCullPass::NiCullPass(const NiCamera& cam, bool auxiliary) : camera(cam), auxiliaryView(auxiliary) {
     for (const NiPlane& p : cam.frustumPlanes) planes.push_back(&p);
 }
 
@@ -166,7 +166,7 @@ bool NiCullPass::OutsideFrustum(const NiAVObject& o) {   // orig: 0x00101A40
 
 void NiCullPass::Cull(NiAVObject* o) {                // orig: 0x00101AC0
     if (o->flags & kNiAVHidden) {                     // AppCulled
-        o->OnNotDrawn();
+        if (!auxiliaryView) o->OnNotDrawn();
         return;
     }
     if (active == 0) {                                // every plane passed: displayed, the counter is NOT written
@@ -176,34 +176,36 @@ void NiCullPass::Cull(NiAVObject* o) {                // orig: 0x00101AC0
     const std::bitset<128> savedMask = passed;
     const u32 savedActive = active;
     if (OutsideFrustum(*o)) {
-        o->OnNotDrawn();
+        if (!auxiliaryView) o->OnNotDrawn();
     } else {
-        o->framesNotDrawn = 0;                        // 0x00101B33
+        if (!auxiliaryView) o->framesNotDrawn = 0;    // 0x00101B33; viewer culling must not affect game counters
         o->OnVisible(*this);
     }
     passed = savedMask;
     active = savedActive;
 }
 
-void VisitForCulling(NiCamera& camera, NiAVObject* scene) {   // orig: NiCamera::Click 0x00100CE0
+void VisitForCulling(NiCamera& camera, NiAVObject* scene, bool auxiliaryView) {   // orig: NiCamera::Click 0x00100CE0
     NiRenderer* r = camera.renderer;
     if (!r) {                                         // (the fake renderer: no display, the counters only)
         if (!scene || !scene->IsVisualObject()) return;   // scene->vf70 (NiNode: flags & 0x0100)
-        NiCullPass pass(camera);
+        NiCullPass pass(camera, auxiliaryView);
         pass.Cull(scene);
         return;
     }
-    BeginOutlineClick();                              // 0x0013C7E0 (the outline polygons' pool from its start)
+    const u32 savedOutlineMode = g_outlineMode;
+    if (auxiliaryView) g_outlineMode = 0;             // do not use the shared outline scratch/polygon pool
+    else BeginOutlineClick();                         // 0x0013C7E0 (the outline polygons' pool from its start)
     // (DAT_002E8DDC = 0xFE770FA6 for the Click, restored after: L, render statistics; not ported)
     r->SetCameraData(camera.world.translate, camera.worldDir, camera.worldUp, camera.worldRight, camera.frustum,
                      camera.port);                    // vfBC (+0xA0, +0x110, +0x11C, +0x128, +0x134, +0x14C)
     r->BeginScene();                                  // vfB4
     if (scene && scene->IsVisualObject()) {           // cam+0x15C, vf70
         const bool accumulating = r->StartAccumulating(camera);   // renderer+8 vf2C (false: renderer+8 released)
-        NiCullPass pass(camera);
+        NiCullPass pass(camera, auxiliaryView);
         pass.renderer = r;
         pass.Cull(scene);                             // 0x00101AC0
-        FinishOutlineClick(camera);                   // 0x0013E3F0 (the last outline polygon attached)
+        if (!auxiliaryView) FinishOutlineClick(camera); // auxiliary views suppress shared outline scratch state
         if (accumulating) r->FinishAccumulating(camera);   // vf30 (then 0x00153490: renderer+8 = the saved sorter)
         // 0x00100E00: the polygons with +0x1E and +0x1F (0x00106AA0 / 0x00106AC0) drawn (0x00106B80: renderer +0xC =
         // the polygon's property state +8, +0x10 = 0, then vfD8) and their slot cleared (SetAt(i, 0) 0x0012B7F0);
@@ -225,6 +227,7 @@ void VisitForCulling(NiCamera& camera, NiAVObject* scene) {   // orig: NiCamera:
     for (size_t i = 0; i < camera.screenPolygonList.size(); ++i)
         if (NiScreenPolygon* p = camera.screenPolygonList[i].Get()) r->DrawScreenPolygon(*p);
     r->EndScene();                                    // vfB8
+    if (auxiliaryView) g_outlineMode = savedOutlineMode;
 }
 
 void NiTriShape::OnVisible(NiCullPass& pass) {        // orig: 0x00116760 (the display)
@@ -270,7 +273,9 @@ void NiBSPNode::OnVisible(NiCullPass& pass) {         // orig: 0x00112390
 }
 
 void NiBillboardNode::OnVisible(NiCullPass& pass) {   // orig: 0x001109E0
-    FaceCamera(pass.camera);                          // 0x001103F0
+    // FaceCamera rewrites this node's live world transform and updates its children. The auxiliary viewer leaves the
+    // gameplay camera's billboard orientation intact; it displays the same current transform without mutating it.
+    if (!pass.auxiliaryView) FaceCamera(pass.camera); // 0x001103F0
     NiNode::OnVisible(pass);                          // 0x001054E0: the children's cull uses the bounds just updated
 }
 
@@ -402,12 +407,14 @@ void ConvertToOutlines(NiAVObject* object) {          // orig: 0x0013E5E0
 
 void NiRoomGroup::OnVisible(NiCullPass& pass) {       // orig: 0x0011F6D0: only the camera's room
     const NiPoint3& p = pass.camera.world.translate;  // cam+0xA0
-    NiRoom* room = lastRoom && lastRoom->ContainsPoint(p) ? lastRoom.Get() : FindRoomContaining(p);   // 0x0011F260
+    NiRoom* room = pass.auxiliaryView
+        ? FindRoomContaining(p)
+        : (lastRoom && lastRoom->ContainsPoint(p) ? lastRoom.Get() : FindRoomContaining(p));   // 0x0011F260
     if (room) {
-        lastRoom = room;
+        if (!pass.auxiliaryView) lastRoom = room;     // the viewer must not replace the gameplay camera's room hint
         pass.Cull(room);
     } else if (lastRoom) {
-        pass.Cull(lastRoom.Get());
+        pass.Cull(lastRoom.Get());                    // a fly camera outside rooms keeps the active gameplay room
     }
 }
 
@@ -475,15 +482,21 @@ void NiSwitchNode::OnVisible(NiCullPass& pass) {      // orig: 0x00113570
     if (i < 0 || static_cast<size_t>(i) >= children_.size()) return;   // (no bounds check in the original)
     NiAVObject* ch = children_[static_cast<size_t>(i)].Get();
     if (!ch) return;
-    if (childRevision.size() < children_.size()) childRevision.resize(children_.size(), 0);
-    if (childRevision[static_cast<size_t>(i)] != revision) {
-        childRevision[static_cast<size_t>(i)] = revision;   // 0x000A4A20
-        ch->UpdateDownwardPass(lastUpdateTime, lastUpdateControllers);   // vf64: a render-time update
+    if (!pass.auxiliaryView) {
+        if (childRevision.size() < children_.size()) childRevision.resize(children_.size(), 0);
+        if (childRevision[static_cast<size_t>(i)] != revision) {
+            childRevision[static_cast<size_t>(i)] = revision;   // 0x000A4A20
+            ch->UpdateDownwardPass(lastUpdateTime, lastUpdateControllers);   // vf64: a render-time update
+        }
     }
     pass.Cull(ch);                                    // (the switch node does not test 0x0100)
 }
 
 void NiLODNode::OnVisible(NiCullPass& pass) {         // orig: 0x001142E0
+    if (pass.auxiliaryView) {                          // retain the LOD chosen by the gameplay camera
+        NiSwitchNode::OnVisible(pass);
+        return;
+    }
     flags = static_cast<u16>(flags & ~kNiAVSwitchUpdateOnlyActive);   // byte +0xB1 &= 0xFB
     const NiPoint3& E = pass.camera.world.translate;
     const double vx = double(worldLodCenter.x) - E.x, vy = double(worldLodCenter.y) - E.y,
@@ -497,6 +510,10 @@ void NiLODNode::OnVisible(NiCullPass& pass) {         // orig: 0x001142E0
 }
 
 void NiFltAnimationNode::OnVisible(NiCullPass& pass) {   // orig: 0x00113E50 -> 0x00113D90(lastUpdateTime)
+    if (pass.auxiliaryView) {                          // render the frame selected by the running game update
+        NiSwitchNode::OnVisible(pass);
+        return;
+    }
     const u32 n = childCount_;                        // +0xD0
     if (n != 0 && period > 0.0f) {
         double x = std::fmod(double(lastUpdateTime), double(period));   // 0x001674BA (L: CRT fmod)

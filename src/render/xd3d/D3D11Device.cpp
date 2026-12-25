@@ -20,6 +20,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -213,6 +214,67 @@ bool DecodeXboxTexels(const Resource& r, DecodedTexture& out) {
     return true;
 }
 
+constexpr u32 kTeleportButtonTextureWidth = 248;
+constexpr u32 kTeleportButtonTextureHeight = 48;
+
+std::array<u8, 7> ButtonGlyph(char c) {
+    // Compact 5x7 uppercase bitmap font for the short viewer toolbar label.
+    switch (c) {
+    case 'A': return {0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001};
+    case 'E': return {0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111};
+    case 'L': return {0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111};
+    case 'O': return {0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110};
+    case 'P': return {0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000};
+    case 'R': return {0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001};
+    case 'T': return {0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100};
+    case 'Y': return {0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100};
+    default: return {};
+    }
+}
+
+std::vector<u8> MakeTeleportButtonPixels(bool hovered, bool enabled) {
+    constexpr u32 w = kTeleportButtonTextureWidth, h = kTeleportButtonTextureHeight;
+    std::vector<u8> pixels(size_t(w) * h * 4);
+    auto put = [&](u32 x, u32 y, u8 r, u8 g, u8 b) {
+        if (x >= w || y >= h) return;
+        u8* p = pixels.data() + (size_t(y) * w + x) * 4;
+        p[0] = r, p[1] = g, p[2] = b, p[3] = 255;
+    };
+
+    const std::array<u8, 3> border = !enabled ? std::array<u8, 3>{83, 91, 94}
+        : hovered ? std::array<u8, 3>{128, 222, 174} : std::array<u8, 3>{75, 151, 128};
+    const std::array<u8, 3> fill = !enabled ? std::array<u8, 3>{42, 48, 51}
+        : hovered ? std::array<u8, 3>{43, 91, 74} : std::array<u8, 3>{31, 57, 58};
+    for (u32 y = 0; y < h; ++y) {
+        for (u32 x = 0; x < w; ++x) {
+            const bool edge = x < 2 || y < 2 || x >= w - 2 || y >= h - 2;
+            const auto& color = edge ? border : fill;
+            put(x, y, color[0], color[1], color[2]);
+        }
+    }
+
+    const std::string_view label = "TELEPORT TO PLAYER";
+    constexpr u32 scale = 2, advance = 12;
+    const u32 textWidth = u32(label.size()) * advance - 2;
+    const u32 startX = (w - textWidth) / 2;
+    const u32 startY = (h - 7 * scale) / 2;
+    const std::array<u8, 3> ink = enabled ? std::array<u8, 3>{245, 250, 246}
+                                          : std::array<u8, 3>{151, 160, 160};
+    for (size_t i = 0; i < label.size(); ++i) {
+        const auto glyph = ButtonGlyph(label[i]);
+        for (u32 row = 0; row < 7; ++row) {
+            for (u32 col = 0; col < 5; ++col) {
+                if (!(glyph[row] & (1u << (4 - col)))) continue;
+                for (u32 sy = 0; sy < scale; ++sy)
+                    for (u32 sx = 0; sx < scale; ++sx)
+                        put(startX + u32(i) * advance + col * scale + sx,
+                            startY + row * scale + sy, ink[0], ink[1], ink[2]);
+            }
+        }
+    }
+    return pixels;
+}
+
 }  // namespace
 
 struct D3D11Device::Impl {
@@ -220,6 +282,16 @@ struct D3D11Device::Impl {
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<ID3D11DeviceContext1> ctx1;
     ComPtr<IDXGISwapChain> swapChain;
+    ComPtr<IDXGISwapChain> auxiliarySwapChain;
+    ComPtr<ID3D11RenderTargetView> auxiliaryWindowRtv;
+    ComPtr<ID3D11Texture2D> auxiliaryOverlayTexture;
+    ComPtr<ID3D11ShaderResourceView> auxiliaryOverlaySrv;
+    ComPtr<ID3D11BlendState> auxiliaryOverlayBlend;
+    u32 auxiliaryOverlayWidth = 0, auxiliaryOverlayHeight = 0;
+    u64 auxiliaryOverlayRevision = ~u64(0);
+    ComPtr<ID3D11Texture2D> auxiliaryButtonTextures[3];
+    ComPtr<ID3D11ShaderResourceView> auxiliaryButtonSrvs[3];
+    u32 auxiliaryWindowWidth = 0, auxiliaryWindowHeight = 0;
     ComPtr<ID3D11VertexShader> vs, clearVs, blitVs;
     ComPtr<ID3D11PixelShader> ps, clearPs, blitPs;
     ComPtr<ID3D11InputLayout> layout;
@@ -252,10 +324,11 @@ struct D3D11Device::Impl {
     std::unordered_map<const Resource*, Target> targets;   // render targets (the back buffer, rendered textures)
     static u32 Physical(u32 logical, double scale) { return std::max(u32(std::lround(logical * scale)), 1u); }
     bool MakeTarget(const Resource* key, bool depth, Target& t);
+    bool CreateAuxiliaryButtonTextures(std::string& error);
     void ApplyScale(double sx, double sy);            // re-makes every target at the new scale (colour content kept)
     // A textured quad over the viewport of `rtv` (the blit shaders): the presentation and the scale's copies.
     void DrawQuad(ID3D11RenderTargetView* rtv, const D3D11_VIEWPORT& v, ID3D11ShaderResourceView* src,
-                  ID3D11SamplerState* sampler);
+                  ID3D11SamplerState* sampler, bool alphaBlend = false);
     struct Tex {
         ComPtr<ID3D11ShaderResourceView> srv;
         ComPtr<ID3D11Texture2D> texture;              // (a YUY2 texture: updated when its texels change)
@@ -431,14 +504,14 @@ void D3D11Device::Impl::ApplyScale(double sx, double sy) {
 }
 
 void D3D11Device::Impl::DrawQuad(ID3D11RenderTargetView* rtv, const D3D11_VIEWPORT& v, ID3D11ShaderResourceView* src,
-                                 ID3D11SamplerState* sampler) {
+                                 ID3D11SamplerState* sampler, bool alphaBlend) {
     // None of the pipeline's state is kept for it or restored after (every Draw / Clear sets all of its own).
     ID3D11ShaderResourceView* none[5] = {};
     ctx->PSSetShaderResources(0, 5, none);           // (the source may be bound as a texture)
     ctx->OMSetRenderTargets(1, &rtv, nullptr);
     ctx->RSSetViewports(1, &v);
     ctx->RSSetState(blitRaster.Get());
-    ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    ctx->OMSetBlendState(alphaBlend ? auxiliaryOverlayBlend.Get() : nullptr, nullptr, 0xFFFFFFFF);
     ctx->OMSetDepthStencilState(nullptr, 0);
     ctx->IASetInputLayout(nullptr);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -449,6 +522,39 @@ void D3D11Device::Impl::DrawQuad(ID3D11RenderTargetView* rtv, const D3D11_VIEWPO
     ctx->Draw(4, 0);
     ctx->PSSetShaderResources(4, 1, none);           // (the source is a render target again next)
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+bool D3D11Device::Impl::CreateAuxiliaryButtonTextures(std::string& error) {
+    if (auxiliaryButtonSrvs[0] && auxiliaryButtonSrvs[1] && auxiliaryButtonSrvs[2]) return true;
+    for (u32 i = 0; i < 3; ++i) {
+        const bool hovered = i == 1;
+        const bool enabled = i != 2;
+        const std::vector<u8> pixels = MakeTeleportButtonPixels(hovered, enabled);
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kTeleportButtonTextureWidth;
+        desc.Height = kTeleportButtonTextureHeight;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initial{};
+        initial.pSysMem = pixels.data();
+        initial.SysMemPitch = kTeleportButtonTextureWidth * 4;
+        HRESULT hr = device->CreateTexture2D(&desc, &initial, &auxiliaryButtonTextures[i]);
+        if (SUCCEEDED(hr))
+            hr = device->CreateShaderResourceView(auxiliaryButtonTextures[i].Get(), nullptr, &auxiliaryButtonSrvs[i]);
+        if (FAILED(hr)) {
+            char message[144];
+            std::snprintf(message, sizeof message, "could not create the viewer toolbar texture (0x%08lX)",
+                          static_cast<unsigned long>(hr));
+            error = message;
+            for (u32 j = 0; j < 3; ++j) auxiliaryButtonSrvs[j].Reset(), auxiliaryButtonTextures[j].Reset();
+            return false;
+        }
+    }
+    return true;
 }
 
 ID3D11ShaderResourceView* D3D11Device::Impl::Texture(Resource* r) {
@@ -661,6 +767,201 @@ void D3D11Device::Resize(u32 width, u32 height) {
     if (SUCCEEDED(d.swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0)))
         d.windowWidth = width, d.windowHeight = height;
     if (d.autoScale) SetRenderScale(0.0);             // the canvas = the window's 4:3 rectangle
+}
+
+bool D3D11Device::CreateAuxiliarySwapChain(HWND__* window, u32 width, u32 height, std::string& error) {
+    Impl& d = *impl_;
+    if (!d.device || !window || !width || !height) {
+        error = "the D3D11 device or auxiliary window is unavailable";
+        return false;
+    }
+    if (d.auxiliarySwapChain) {
+        error = "an auxiliary D3D11 swap chain already exists";
+        return false;
+    }
+
+    // Reuse the adapter/factory and device that own the game's primary swap chain. In particular, do not call
+    // D3D11CreateDeviceAndSwapChain here: a second device would split resource ownership from the game renderer.
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory> factory;
+    HRESULT hr = d.device.As(&dxgiDevice);
+    if (SUCCEEDED(hr)) hr = dxgiDevice->GetAdapter(&adapter);
+    if (SUCCEEDED(hr))
+        hr = adapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(factory.GetAddressOf()));
+    if (FAILED(hr)) {
+        char b[96];
+        std::snprintf(b, sizeof b, "could not obtain the D3D11 DXGI factory (0x%08lX)",
+                      static_cast<unsigned long>(hr));
+        error = b;
+        return false;
+    }
+
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    sd.BufferCount = 2;
+    sd.BufferDesc.Width = width, sd.BufferDesc.Height = height;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = reinterpret_cast<HWND>(window);   // SDL's native HWND (or SDL_Window* for DXVK-native)
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    hr = factory->CreateSwapChain(d.device.Get(), &sd, &d.auxiliarySwapChain);
+    if (FAILED(hr)) {
+        char b[112];
+        std::snprintf(b, sizeof b, "the viewer's D3D11 swap chain could not be created (0x%08lX)",
+                      static_cast<unsigned long>(hr));
+        error = b;
+        return false;
+    }
+    factory->MakeWindowAssociation(reinterpret_cast<HWND>(window), DXGI_MWA_NO_ALT_ENTER);
+
+    ComPtr<ID3D11Texture2D> back;
+    hr = d.auxiliarySwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                        reinterpret_cast<void**>(back.GetAddressOf()));
+    if (SUCCEEDED(hr)) hr = d.device->CreateRenderTargetView(back.Get(), nullptr, &d.auxiliaryWindowRtv);
+    if (FAILED(hr)) {
+        d.auxiliarySwapChain.Reset();
+        d.auxiliaryWindowRtv.Reset();
+        char b[112];
+        std::snprintf(b, sizeof b, "the viewer's D3D11 back-buffer view could not be created (0x%08lX)",
+                      static_cast<unsigned long>(hr));
+        error = b;
+        return false;
+    }
+    if (!d.CreateAuxiliaryButtonTextures(error)) {
+        d.auxiliaryWindowRtv.Reset();
+        d.auxiliarySwapChain.Reset();
+        return false;
+    }
+    D3D11_BLEND_DESC overlayBlendDesc{};
+    overlayBlendDesc.RenderTarget[0].BlendEnable = TRUE;
+    overlayBlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    overlayBlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    overlayBlendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    overlayBlendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    overlayBlendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    overlayBlendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    overlayBlendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = d.device->CreateBlendState(&overlayBlendDesc, &d.auxiliaryOverlayBlend);
+    if (FAILED(hr)) {
+        d.auxiliaryWindowRtv.Reset();
+        d.auxiliarySwapChain.Reset();
+        error = "could not create the viewer overlay alpha-blend state";
+        return false;
+    }
+    d.auxiliaryWindowWidth = width, d.auxiliaryWindowHeight = height;
+    d.auxiliaryOverlayRevision = ~u64(0);
+    return true;
+}
+
+void D3D11Device::ResizeAuxiliarySwapChain(u32 width, u32 height) {
+    Impl& d = *impl_;
+    if (!d.auxiliarySwapChain || !width || !height ||
+        (d.auxiliaryWindowRtv && width == d.auxiliaryWindowWidth && height == d.auxiliaryWindowHeight)) return;
+    d.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    d.auxiliaryWindowRtv.Reset();
+    if (SUCCEEDED(d.auxiliarySwapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) {
+        ComPtr<ID3D11Texture2D> back;
+        if (SUCCEEDED(d.auxiliarySwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                                      reinterpret_cast<void**>(back.GetAddressOf()))) &&
+            SUCCEEDED(d.device->CreateRenderTargetView(back.Get(), nullptr, &d.auxiliaryWindowRtv)))
+            d.auxiliaryWindowWidth = width, d.auxiliaryWindowHeight = height;
+        d.auxiliaryOverlayRevision = ~u64(0);
+    }
+}
+
+void D3D11Device::DestroyAuxiliarySwapChain() {
+    Impl& d = *impl_;
+    if (d.ctx) d.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    d.auxiliaryWindowRtv.Reset();
+    d.auxiliarySwapChain.Reset();
+    d.auxiliaryOverlaySrv.Reset();
+    d.auxiliaryOverlayTexture.Reset();
+    d.auxiliaryOverlayBlend.Reset();
+    d.auxiliaryOverlayWidth = d.auxiliaryOverlayHeight = 0;
+    d.auxiliaryOverlayRevision = ~u64(0);
+    for (u32 i = 0; i < 3; ++i) d.auxiliaryButtonSrvs[i].Reset(), d.auxiliaryButtonTextures[i].Reset();
+    d.auxiliaryWindowWidth = d.auxiliaryWindowHeight = 0;
+}
+
+bool D3D11Device::PresentAuxiliary(Resource* source, u32 buttonX, u32 buttonY, u32 buttonWidth,
+                                   u32 buttonHeight, bool buttonHovered, bool buttonEnabled,
+                                   const std::vector<u8>& overlayPixels, u32 overlayWidth, u32 overlayHeight,
+                                   u64 overlayRevision) {
+    Impl& d = *impl_;
+    if (!d.device || !d.auxiliarySwapChain || !d.auxiliaryWindowRtv || !source) return false;
+    Impl::Target* src = d.ColorTarget(source);
+    if (!src || !src->srv || !src->physicalWidth || !src->physicalHeight) return false;
+
+    const f32 black[4] = {0, 0, 0, 1};
+    d.ctx->ClearRenderTargetView(d.auxiliaryWindowRtv.Get(), black);
+    const double fit = std::min(double(d.auxiliaryWindowWidth) / src->physicalWidth,
+                                double(d.auxiliaryWindowHeight) / src->physicalHeight);
+    const u32 w = std::max(u32(std::lround(src->physicalWidth * fit)), 1u);
+    const u32 h = std::max(u32(std::lround(src->physicalHeight * fit)), 1u);
+    const D3D11_VIEWPORT v{f32((d.auxiliaryWindowWidth - w) / 2), f32((d.auxiliaryWindowHeight - h) / 2),
+                           f32(w), f32(h), 0, 1};
+    d.DrawQuad(d.auxiliaryWindowRtv.Get(), v, src->srv.Get(), d.blitSamplers[0].Get());
+
+    // Transparent viewer UI and world-space debug lines are a tiny D3D11 texture composited over the same
+    // auxiliary swap chain. The texture is updated only when the CPU-side overlay revision changes.
+    if (!overlayPixels.empty() && overlayWidth && overlayHeight &&
+        overlayPixels.size() >= size_t(overlayWidth) * overlayHeight * 4) {
+        if (!d.auxiliaryOverlayTexture || overlayWidth != d.auxiliaryOverlayWidth ||
+            overlayHeight != d.auxiliaryOverlayHeight) {
+            d.auxiliaryOverlaySrv.Reset();
+            d.auxiliaryOverlayTexture.Reset();
+            D3D11_TEXTURE2D_DESC overlayDesc{};
+            overlayDesc.Width = overlayWidth;
+            overlayDesc.Height = overlayHeight;
+            overlayDesc.MipLevels = 1;
+            overlayDesc.ArraySize = 1;
+            overlayDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            overlayDesc.SampleDesc.Count = 1;
+            overlayDesc.Usage = D3D11_USAGE_DEFAULT;
+            overlayDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            HRESULT overlayHr = d.device->CreateTexture2D(&overlayDesc, nullptr, &d.auxiliaryOverlayTexture);
+            if (SUCCEEDED(overlayHr))
+                overlayHr = d.device->CreateShaderResourceView(d.auxiliaryOverlayTexture.Get(), nullptr,
+                                                                 &d.auxiliaryOverlaySrv);
+            if (FAILED(overlayHr)) {
+                d.auxiliaryOverlayTexture.Reset();
+                d.auxiliaryOverlaySrv.Reset();
+                d.auxiliaryOverlayWidth = d.auxiliaryOverlayHeight = 0;
+            } else {
+                d.auxiliaryOverlayWidth = overlayWidth;
+                d.auxiliaryOverlayHeight = overlayHeight;
+                d.auxiliaryOverlayRevision = ~u64(0);
+            }
+        }
+        if (d.auxiliaryOverlayTexture && d.auxiliaryOverlaySrv &&
+            d.auxiliaryOverlayRevision != overlayRevision) {
+            d.ctx->UpdateSubresource(d.auxiliaryOverlayTexture.Get(), 0, nullptr, overlayPixels.data(),
+                                     overlayWidth * 4, 0);
+            d.auxiliaryOverlayRevision = overlayRevision;
+        }
+        if (d.auxiliaryOverlaySrv) {
+            const D3D11_VIEWPORT overlayViewport{0, 0, f32(d.auxiliaryWindowWidth),
+                                                 f32(d.auxiliaryWindowHeight), 0, 1};
+            d.DrawQuad(d.auxiliaryWindowRtv.Get(), overlayViewport, d.auxiliaryOverlaySrv.Get(),
+                       d.blitSamplers[1].Get(), true);
+        }
+    }
+
+    // A small D3D11-rendered toolbar button lives on top of the scene image. It shares the viewer swap chain and
+    // device; no SDL renderer or second graphics context is created.
+    if (buttonWidth && buttonHeight && buttonX < d.auxiliaryWindowWidth && buttonY < d.auxiliaryWindowHeight) {
+        const u32 wButton = std::min(buttonWidth, d.auxiliaryWindowWidth - buttonX);
+        const u32 hButton = std::min(buttonHeight, d.auxiliaryWindowHeight - buttonY);
+        const u32 textureIndex = !buttonEnabled ? 2u : (buttonHovered ? 1u : 0u);
+        if (d.auxiliaryButtonSrvs[textureIndex]) {
+            const D3D11_VIEWPORT buttonViewport{f32(buttonX), f32(buttonY), f32(wButton), f32(hButton), 0, 1};
+            d.DrawQuad(d.auxiliaryWindowRtv.Get(), buttonViewport, d.auxiliaryButtonSrvs[textureIndex].Get(),
+                       d.blitSamplers[0].Get());
+        }
+    }
+    return SUCCEEDED(d.auxiliarySwapChain->Present(0, 0));   // do not introduce a second VSync wait into the game loop
 }
 
 void D3D11Device::SetFilter(Filter filter) { impl_->filter = filter; }

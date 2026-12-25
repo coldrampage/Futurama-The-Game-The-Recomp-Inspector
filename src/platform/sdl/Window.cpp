@@ -90,20 +90,25 @@ HWND__* Window::NativeHandle() const {
 
 bool Window::Pump() {
     SDL_Event e;
+    const Uint32 mainWindowId = window_ ? SDL_GetWindowID(window_) : 0;
     while (SDL_PollEvent(&e)) {
+        if (e.type != SDL_EVENT_QUIT && auxiliaryEventHandler_ && auxiliaryEventHandler_(e)) continue;
         switch (e.type) {
         case SDL_EVENT_QUIT:
-        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
             closed_ = true;
             break;
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            if (e.window.windowID == mainWindowId) closed_ = true;
+            break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-            if (e.window.data1 > 0 && e.window.data2 > 0 &&
+            if (e.window.windowID == mainWindowId && e.window.data1 > 0 && e.window.data2 > 0 &&
                 (u32(e.window.data1) != width_ || u32(e.window.data2) != height_)) {
                 width_ = u32(e.window.data1), height_ = u32(e.window.data2);
                 resized_ = true;
             }
             break;
         case SDL_EVENT_KEY_DOWN:
+            if (e.key.windowID != mainWindowId) break;
             if (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)) {   // Alt+Enter: the full-screen toggle
                 if (!e.key.repeat) SetFullscreen(!fullscreen_);
                 break;
@@ -111,16 +116,16 @@ bool Window::Pump() {
             if (!e.key.repeat && e.key.scancode < 512) pressed_[e.key.scancode] = true;
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            if (e.button.button == SDL_BUTTON_RIGHT) looking_ = true;
+            if (e.button.windowID == mainWindowId && e.button.button == SDL_BUTTON_RIGHT) looking_ = true;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
-            if (e.button.button == SDL_BUTTON_RIGHT) looking_ = false;
+            if (e.button.windowID == mainWindowId && e.button.button == SDL_BUTTON_RIGHT) looking_ = false;
             break;
         case SDL_EVENT_MOUSE_MOTION:
-            if (looking_) dx_ += s32(e.motion.xrel), dy_ += s32(e.motion.yrel);
+            if (e.motion.windowID == mainWindowId && looking_) dx_ += s32(e.motion.xrel), dy_ += s32(e.motion.yrel);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
-            looking_ = false;
+            if (e.window.windowID == mainWindowId) looking_ = false;
             break;
         default:
             break;
@@ -130,6 +135,7 @@ bool Window::Pump() {
 }
 
 bool Window::KeyDown(int scancode) const {
+    if (!window_ || SDL_GetKeyboardFocus() != window_) return false;
     if (scancode < 0 || scancode >= SDL_SCANCODE_COUNT) return false;
     const bool* keys = SDL_GetKeyboardState(nullptr);
     return keys && keys[scancode];

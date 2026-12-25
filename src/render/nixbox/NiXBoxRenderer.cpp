@@ -1,6 +1,7 @@
 // NiXBoxRenderer; see NiXBoxRenderer.h. x87 arithmetic in the original's order (double = the extended register,
 // F() = a float store).
 #include "render/nixbox/NiXBoxRenderer.h"
+#include "render/xd3d/D3D11Device.h"
 
 #include "core/CrtQsort.h"
 #include "engine/ni/NiCull.h"
@@ -162,6 +163,42 @@ bool NiXBoxRenderer::CreateRenderedTextureData(ni::NiRenderedTexture& texture) {
     // (+0x18 released and cleared, +0x1C = 0; the texture manager's registration 0x0015DA40: NOT PORTED, no D3D)
     renderedTextures_[&texture] = std::move(t);
     return true;
+}
+
+bool NiXBoxRenderer::PresentRenderedTexture(const ni::NiRenderedTexture& texture, u32 buttonX, u32 buttonY,
+                                            u32 buttonWidth, u32 buttonHeight, bool buttonHovered,
+                                            bool buttonEnabled, const std::vector<u8>& overlayPixels,
+                                            u32 overlayWidth, u32 overlayHeight, u64 overlayRevision) {
+    const auto it = renderedTextures_.find(&texture);
+    if (it == renderedTextures_.end() || !it->second || !it->second->texture) return false;
+    auto* device = dynamic_cast<xd3d::D3D11Device*>(&d3d_);
+    return device && device->PresentAuxiliary(it->second->texture, buttonX, buttonY, buttonWidth, buttonHeight,
+                                               buttonHovered, buttonEnabled, overlayPixels, overlayWidth,
+                                               overlayHeight, overlayRevision);
+}
+
+void NiXBoxRenderer::BeginAuxiliaryDebug(bool wireframe, bool lighting) {
+    if (auxiliaryDebugActive_) return;
+    auxiliarySavedFillMode_ = state_->rs[RS_FILLMODE][0];
+    auxiliarySavedLighting_ = state_->rs[RS_LIGHTING][0];
+    auxiliarySavedWireframeCache_ = state_->wireframe;
+    auxiliaryWireframe_ = wireframe;
+    auxiliaryLighting_ = lighting;
+    auxiliaryDebugActive_ = true;
+}
+
+void NiXBoxRenderer::ApplyAuxiliaryDebug() {
+    if (!auxiliaryDebugActive_) return;
+    if (auxiliaryWireframe_) state_->SetComplex(RS_FILLMODE, 0x1B01u); // D3DFILL_WIREFRAME
+    if (!auxiliaryLighting_) state_->SetRenderState(RS_LIGHTING, 0u, false);
+}
+
+void NiXBoxRenderer::EndAuxiliaryDebug() {
+    if (!auxiliaryDebugActive_) return;
+    auxiliaryDebugActive_ = false;
+    state_->SetComplex(RS_FILLMODE, auxiliarySavedFillMode_);
+    state_->wireframe = auxiliarySavedWireframeCache_;
+    state_->SetRenderState(RS_LIGHTING, auxiliarySavedLighting_, false);
 }
 
 void NiXBoxRenderer::BeginScene() {                   // orig: 0x001489E0
@@ -741,6 +778,7 @@ void NiXBoxRenderer::DrawParticles(ni::NiGeometryData& data, const ni::NiTransfo
     // (+0x32C = the bound, for the pipeline)
     if (!propertyState) return;                       // (the original reads the null state)
     state_->UpdateRenderState(*propertyState);        // 0x00159D60
+    ApplyAuxiliaryDebug();
     // 0x00159EE0 / 0x00159EF0: the passes and the first one (the particles' texture sets: 1, L)
     const u32 passFlags = pipeline_->BuildPasses(*propertyState, effectState, 1);
     pipeline_->NextPass();
@@ -905,6 +943,7 @@ void NiXBoxRenderer::DrawGeometry(ni::NiGeometryData* data, ni::NiSkinInstance* 
     // (the property state's renderer-specific property +0x18 with a shader object: none in this game, L)
     pipeline_->Begin(props);                          // 0x0015AAF0
     state_->UpdateRenderState(props);                 // 0x00159D60
+    ApplyAuxiliaryDebug();
     const u32 passFlags = pipeline_->BuildPasses(props, effectState, sets);   // 0x00159EE0 -> vf08 0x001643F0
     state_->SetComplex(RS_VERTEXBLEND, state_->vertexBlendTable[0]);   // (the cache +0x674 vs +0xE8)
     if (!(passFlags & 0x800000)) SetWorldTransform(world);   // 0x00148A30 (+0x32C = the bound)

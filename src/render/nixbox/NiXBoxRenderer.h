@@ -74,6 +74,14 @@ public:
     void SetAccumulator(ni::NiAccumulator* a) override { accumulator_ = a; }   // orig: 0x00153490
     bool SetRenderTarget(ni::NiRenderedTexture* texture) override;           // orig: 0x00146490
     bool CreateRenderedTextureData(ni::NiRenderedTexture& texture) override;  // orig: 0x00147410
+    // Present one of this renderer's existing render textures in the D3D11 auxiliary swap chain, with the viewer's
+    // transparent UI and world-space inspection overlays composited by the shared device after the scene image.
+    bool PresentRenderedTexture(const ni::NiRenderedTexture& texture, u32 buttonX, u32 buttonY, u32 buttonWidth,
+                                u32 buttonHeight, bool buttonHovered, bool buttonEnabled,
+                                const std::vector<u8>& overlayPixels, u32 overlayWidth, u32 overlayHeight,
+                                u64 overlayRevision);
+    void BeginAuxiliaryDebug(bool wireframe, bool lighting);
+    void EndAuxiliaryDebug();
     ni::NiGeometryGroup* CreateGeometryGroup(u32 type) override;    // orig: 0x0015C5C0
     void DestroyGeometryGroup(ni::NiGeometryGroup* group) override;   // orig: group vf00, 0x0015C3D0
     void AddToGeometryGroup(ni::NiGeometryGroup* group, ni::NiGeometryData& data) override;   // orig: 0x0015C7B0
@@ -212,6 +220,11 @@ private:
     };
     Accumulator acc_{*this};
     ni::NiAccumulator* accumulator_ = &acc_;          // renderer +8
+    bool auxiliaryDebugActive_ = false;
+    bool auxiliaryWireframe_ = false, auxiliaryLighting_ = true;
+    u32 auxiliarySavedFillMode_ = 0, auxiliarySavedLighting_ = 0;
+    u8 auxiliarySavedWireframeCache_ = 0;
+    void ApplyAuxiliaryDebug();
 
 };
 

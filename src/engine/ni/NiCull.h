@@ -20,8 +20,11 @@ struct NiCullPass {
     u32 active = 6;                                   // the planes not passed yet
 
     NiRenderer* renderer = nullptr;                   // cam+0x1A8 (null: no display)
+    // An auxiliary camera (the live viewer) must not alter state owned by the gameplay-camera pass: LOD/switch
+    // selections, billboard transforms, room hints, or framesNotDrawn counters.
+    bool auxiliaryView = false;
 
-    explicit NiCullPass(const NiCamera& cam);
+    explicit NiCullPass(const NiCamera& cam, bool auxiliary = false);
     void Cull(NiAVObject* o);                         // orig: 0x00101AC0
     bool OutsideFrustum(const NiAVObject& o);         // orig: 0x00101A40
 };
@@ -32,7 +35,7 @@ int PlaneSide(const NiBound& b, const NiPlane& p);
 // orig: NiCamera::Click 0x00100CE0: the scene is culled when it is a visual object. With the camera's renderer
 // (NiCamera::renderer) the visible geometry is displayed too: SetCameraData, BeginScene, the accumulator, the cull
 // with the geometry classes' display, FinishAccumulating, EndScene; without one, the cull pass alone (the counters).
-void VisitForCulling(NiCamera& camera, NiAVObject* scene);
+void VisitForCulling(NiCamera& camera, NiAVObject* scene, bool auxiliaryView = false);
 
 // orig: 0x0013E5E0 (cdecl; the HUD head's model): a node with a NiTriBasedGeom child becomes an outline (with
 // controllers: its children move into a new outline child; else a clone of it as a NiOutline takes its place in

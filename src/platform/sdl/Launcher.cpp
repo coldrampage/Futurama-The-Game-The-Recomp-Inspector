@@ -168,6 +168,18 @@ bool SetUpConsole() {
 #endif
 }
 
+bool OpenConsole() {
+#ifdef _WIN32
+    if (!GetConsoleWindow() && !AttachConsole(ATTACH_PARENT_PROCESS) && !AllocConsole()) return false;
+    FILE* f = nullptr;
+    freopen_s(&f, "CONOUT$", "w", stdout);
+    freopen_s(&f, "CONOUT$", "w", stderr);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+#endif
+    return true;
+}
+
 void ErrorBox(const std::string& text) {
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Futurama", text.c_str(), nullptr);
 }
