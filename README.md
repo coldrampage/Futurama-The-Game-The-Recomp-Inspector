@@ -1,5 +1,10 @@
 ![Fry at his PC, launching Futurama: The Game Recomp](docs/header.png)
 
+![inspector1](docs/inspector.jpg)
+
+![inspector2](docs/inspector2.jpg)
+
+
 # Futurama: The Game: The Recomp
 
 **Good news, everyone!** The 2003 Futurama game for the original Xbox now runs natively on Windows and Linux!
@@ -43,6 +48,8 @@ It starts full screen at your screen's resolution, 4:3 with black bars; Alt+Ente
 | `--filter nearest` | crisp unfiltered pixels instead of smooth scaling |
 | `--aspect 16:9` | widescreen, up to super-ultrawide (`16:10`, `21:9`, `32:9`, any `w:h`, or `auto` = your screen's shape): more world at the sides, the HUD at the edges, movies and splashes centred (default `4:3`; see below) |
 | `--saves <folder>` | where saves go (default `%APPDATA%\FuturamaRecomp\saves`, or `~/.local/share/FuturamaRecomp/saves` on Linux) |
+| `--inspector` | Launch with the inspector |
+| `--viewer` | Launch with the 3D interactive viewer |
 
 An Xbox controller just works, and so do most other pads (DualShock, DualSense, Switch Pro and the like), plugged in
 before or during play. No controller? The keyboard does it too (the physical keys, on any layout):
